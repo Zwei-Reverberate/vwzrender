@@ -5,13 +5,14 @@
 #include <demo/demo4.h>
 #include <demo/demo5.h>
 #include <demo/demo6.h>
+#include <demo/demo7.h>
 #include <log.h>
 
 int main()
 {
 	vwz::log::init();
 
-	demo::DemoBase<demo::Demo6> demo;
+	demo::DemoBase<demo::Demo7> demo;
 	demo.run();
 
 	return 0;

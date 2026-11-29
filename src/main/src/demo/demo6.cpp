@@ -39,7 +39,7 @@ void demo::Demo6::runVkCommand()
 		VWZ_LOG_ERROR("VK-CMD SUMMARY: surface=FAILED");
 		return;
 	}
-	VWZ_LOG_INFO("[2/5] 窗口就绪(未显示) + Surface 就位");
+	VWZ_LOG_INFO("窗口就绪(未显示) + Surface 就位");
 
 	
 	const std::vector<zvk::PhysicalDeviceInfo> devices = zvk::enumeratePhysicalDevices(instance.handle());

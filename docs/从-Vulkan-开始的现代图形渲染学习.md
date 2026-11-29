@@ -1889,7 +1889,7 @@ const VkResult createResult = vkCreateDevice(physicalDevice, &createInfo, nullpt
 
 **命令池**
 
-`VkCommandPool` 是命令缓冲的来源，负责它们的分配和回收。池属于某个逻辑设备，并且绑定一个队列族：从池里分配的命令缓冲只能提交给这个族的队列。
+`VkCommandPool` 是命令缓冲的来源，负责它们的分配和回收。池属于某个逻辑设备，并且绑定一个队列族，从池里分配的命令缓冲只能提交给这个族的队列。
 
 ```c++
 VkCommandPoolCreateInfo createInfo{};
@@ -1902,8 +1902,8 @@ const VkResult result = vkCreateCommandPool(device, &createInfo, nullptr, &m_poo
 
 - `queueFamilyIndex`：队列族下标。demo6 用图形族，因为提交的目标是 `graphicsQueue()`。
 - `flags`：两个标志，默认都不设。
-	- `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`：允许单独重置某个命令缓冲，包括重新开始录制时的隐式重置。不设的话只能用 `vkResetCommandPool` 整池重置。
-	- `VK_COMMAND_POOL_CREATE_TRANSIENT_BIT`：声明池里的命令缓冲生命周期都较短，驱动可以据此选择内存分配策略。
+  - `VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT`：允许单独重置某个命令缓冲，包括重新开始录制时的隐式重置。不设的话只能用 `vkResetCommandPool` 整池重置。
+  - `VK_COMMAND_POOL_CREATE_TRANSIENT_BIT`：声明池里的命令缓冲生命周期都较短，驱动可以据此选择内存分配策略。
 
 > 命令池需要外部同步：同一时刻只能有一个线程操作一个池。多线程录制时每个线程各建一个池，这也是命令池存在的主要理由。
 
@@ -1979,10 +1979,9 @@ vkCmdFillBuffer(cmd, buffer.handle(), 0, VK_WHOLE_SIZE, kPattern);
 
 > 两种 buffer 不是一回事。命令缓冲（`VkCommandBuffer`）承载的是命令；这里的 buffer（`VkBuffer`）承载的是数据，是命令的操作对象。
 
-两条规则：
+同一个命令缓冲里的命令按录制顺序执行。
 
-- 同一个命令缓冲里的命令按录制顺序执行。
-- 命令的参数在录制时就写进命令缓冲，之后修改局部变量不影响已录好的命令。但命令引用的资源必须活到执行结束，不能录完就销毁。
+命令的参数在录制时就写进命令缓冲，之后修改局部变量不影响已录好的命令。但命令引用的资源必须活到执行结束，不能录完就销毁。
 
 &nbsp;
 
@@ -2024,21 +2023,19 @@ vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
 
 &nbsp;
 
-**一次性提交**
+**一次提交**
 
 `oneTimeSubmit` 把上面这套流程封装成一个函数：建围栏、分配、录制、提交、等待、释放，调用方只需要提供录制的内容。
 
 ```c++
 const bool submitted = zvk::oneTimeSubmit(device.handle(), queue, pool,
-	[&buffer](VkCommandBuffer cmd) 
-	{
-		vkCmdFillBuffer(cmd, buffer.handle(), 0, VK_WHOLE_SIZE, kPattern);
-	});
+[&buffer](VkCommandBuffer cmd) 
+{
+	vkCmdFillBuffer(cmd, buffer.handle(), 0, VK_WHOLE_SIZE, kPattern);
+});
 ```
 
 返回时 GPU 的工作已经完成，可以放心读结果。它每次都阻塞 CPU，并且每次新建围栏、重新分配命令缓冲，所以只适合初始化阶段的少量工作，比如往显存上传数据，不适合放进每帧。
-
-`CommandPool` 是上下文对象，不可拷贝、不可移动。`allocate` 返回裸句柄，命令缓冲目前没有包装类，释放由调用方负责；在 demo6 里由 `oneTimeSubmit` 用完即释放。
 
 &nbsp;
 
@@ -2056,7 +2053,7 @@ demo6 的流程：
 
 ## 2. buffer
 
-`VkBuffer` 是一块给 GPU 用的存储区域，以字节为单位，按偏移访问。可以视作一个不限定元素类型的字节数组，渲染中的顶点、索引、着色器参数等都可存放在其中。
+`VkBuffer` 是一块给 GPU 用的存储区域，以字节为单位，按偏移访问。可以视作一个不限定元素类型的字节数组，渲染中的顶点数据、索引数据、着色器参数等都可存放在其中。
 
 &nbsp;
 
@@ -2171,3 +2168,256 @@ vkCmdCopyBuffer(cmd, staging.handle(), m_buffer, 1, &region);
 `Buffer` 是资源对象，不可拷贝，可移动。移动时用 `std::exchange` 把句柄转走并清空源对象。缓冲和内存都属于逻辑设备，必须先于设备销毁。
 
 &nbsp;
+
+# 6. 交换链与呈现
+
+## 1. SwapChain
+
+交换链（`VkSwapchainKHR`）是一组和 surface 关联的图像。应用在其中一张图像上渲染，然后把它交给呈现引擎显示到窗口上。屏幕上某一时刻只显示一张，其余的可以排队等待。
+
+交换链里的图像由平台创建，归呈现引擎所有，应用不需要为它们分配内存。这一点和 `VkBuffer` 不同。应用对一张图像的使用权从取到它开始，到交还为止，中间才能转换布局、录制渲染命令。
+
+&nbsp;
+
+**查询表面能力**
+
+使用三个函数查询 surface 支持的内容用以决定交换链的参数。
+
+```c++
+VkSurfaceCapabilitiesKHR caps{};
+vkGetPhysicalDeviceSurfaceCapabilitiesKHR(physicalDevice, surface, &caps);
+
+std::uint32_t formatCount = 0;
+vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount, nullptr);
+std::vector<VkSurfaceFormatKHR> formats(formatCount);
+vkGetPhysicalDeviceSurfaceFormatsKHR(physicalDevice, surface, &formatCount, formats.data());
+```
+
+格式列表和呈现模式列表都采用 Vulkan 常见的两段式查询：第一次取数量，第二次取内容。`vkGetPhysicalDeviceSurfacePresentModesKHR` 的用法相同。
+
+`VkSurfaceCapabilitiesKHR` 里用到的成员：
+
+- `minImageCount`、`maxImageCount`：交换链里图像数量的范围。`maxImageCount` 为 0 表示没有上限。
+- `currentExtent`：surface 当前的像素尺寸。如果是 `(0xFFFFFFFF, 0xFFFFFFFF)`，表示由应用决定，这时要在 `minImageExtent` 和 `maxImageExtent` 之间选一个。
+- `currentTransform`：surface 当前的旋转或翻转。
+- `supportedCompositeAlpha`：窗口和其他窗口合成时支持的 alpha 处理方式。
+
+`vkGetPhysicalDeviceSurfaceFormatsKHR` 返回格式和色彩空间的组合列表。如果列表里只有一项且格式是 `VK_FORMAT_UNDEFINED`，表示平台没有偏好，由应用指定。
+
+`vkGetPhysicalDeviceSurfacePresentModesKHR` 返回支持的呈现模式，决定呈现引擎何时把图像显示出来：
+
+- `VK_PRESENT_MODE_FIFO_KHR`：等到下一个垂直消隐期（VBLANK）再更新图像，不会撕裂。它是唯一要求必须支持的模式，效果等同于垂直同步。
+- `VK_PRESENT_MODE_MAILBOX_KHR`：同样等垂直消隐期，但只保留最新的一个待呈现请求，其余的被替换掉。
+- `VK_PRESENT_MODE_IMMEDIATE_KHR`：立即更新，可能出现撕裂。
+
+&nbsp;
+
+**创建交换链**
+
+```c++
+VkSwapchainCreateInfoKHR createInfo{};
+createInfo.sType = VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR;
+createInfo.surface = surface;
+createInfo.minImageCount = imageCount;
+createInfo.imageFormat = chosen.format;
+createInfo.imageColorSpace = chosen.colorSpace;
+createInfo.imageExtent = extent;
+createInfo.imageArrayLayers = 1;
+createInfo.imageUsage = VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
+createInfo.preTransform = caps.currentTransform;
+createInfo.compositeAlpha = pickCompositeAlpha(caps.supportedCompositeAlpha);
+createInfo.presentMode = presentMode;
+createInfo.clipped = VK_TRUE;
+createInfo.oldSwapchain = m_swapchain;
+```
+
+- `minImageCount`：应用需要的最少图像数，必须不小于 `caps.minImageCount`。demo7 取 `minImageCount + 1`，再按 `maxImageCount` 截断，多一张可以让 GPU 绘制下一帧时不必等屏幕。
+- `imageFormat`、`imageColorSpace`：必须取自查询到的组合。demo7 优先选 `VK_FORMAT_B8G8R8A8_SRGB` 加 `VK_COLOR_SPACE_SRGB_NONLINEAR_KHR`。
+- `imageExtent`：图像尺寸。窗口尺寸固定时取 `currentExtent`。
+- `imageArrayLayers`：每张图像的层数，普通窗口是 1。
+- `imageUsage`：声明要怎么使用这些图像，必须是 `supportedUsageFlags` 的子集。demo7 用 `TRANSFER_DST` 来清屏，用 `COLOR_ATTACHMENT` 供以后绘制。
+- `preTransform`：呈现前对图像做的变换。填 `currentTransform` 表示不额外旋转。
+- `compositeAlpha`：与桌面其他窗口合成时的 alpha 处理方式，必须取自 `supportedCompositeAlpha`。
+- `clipped`：允许平台丢弃被其他窗口遮住的像素。demo7 不读回图像内容，设为 `VK_TRUE`。
+- `imageSharingMode`：图形队列族和呈现队列族不同时用 `CONCURRENT` 并列出两个族，否则用 `EXCLUSIVE`。
+- `oldSwapchain`：重建时填旧的交换链，见下文。
+
+> 传入 `oldSwapchain` 后，旧交换链立即进入退役状态，即使新交换链创建失败也一样。
+
+创建之后用 `vkGetSwapchainImagesKHR` 取出图像，再为每张建一个 `VkImageView`。图像数量可能多于 `minImageCount`，所以要先查数量、再取图像，调用两次。
+
+&nbsp;
+
+**获取图像**
+
+```c++
+VkResult result = vkAcquireNextImageKHR(device, swapchain.handle(), UINT64_MAX,
+	acquireSemaphores[slot].handle(), VK_NULL_HANDLE, &imageIndex);
+```
+
+`vkAcquireNextImageKHR` 向呈现引擎申请一张可以用的图像，返回它在图像数组里的下标。没有空闲图像时它会等待，第三个参数是超时时间。第四个参数是一个信号量：图像可用时它被触发，后面的命令要等它。
+
+两个需要处理的返回值：
+
+- `VK_ERROR_OUT_OF_DATE_KHR`：交换链和 surface 已经不匹配，比如窗口大小变了，这张图像不能用，必须重建交换链。
+- `VK_SUBOPTIMAL_KHR`：还能用，但条件不再是最优的。demo7 用这一帧继续渲染，同时标记重建。
+
+> 取到图像后，必须先用同步原语确认呈现引擎已经读完这张图像，才能修改它。demo7 用获取信号量来保证这一点。
+
+&nbsp;
+
+**清屏**
+
+图像有布局（layout）这个属性，表示它当前为哪种访问方式做了优化。对图像做某种操作之前，要先用屏障把它转换到对应的布局。demo7 的顺序是：
+
+```c++
+toTransfer.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+toTransfer.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+```
+
+第一道屏障把图像转到 `TRANSFER_DST_OPTIMAL`。旧布局填 `UNDEFINED`，表示不关心原有内容，因为整张图像马上要被覆盖。
+
+```c++
+vkCmdClearColorImage(cmd, image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, &clearColor, 1, &range);
+```
+
+`vkCmdClearColorImage` 用一种颜色填满图像。图像必须带有 `TRANSFER_DST` 用途，处于 `TRANSFER_DST_OPTIMAL` 布局，并且格式不能是深度模板或压缩格式。
+
+```c++
+toPresent.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+toPresent.newLayout = VK_IMAGE_LAYOUT_PRESENT_SRC_KHR;
+```
+
+第二道屏障把图像转到 `PRESENT_SRC_KHR`，呈现引擎只从这个布局读取图像。
+
+&nbsp;
+
+**呈现**
+
+```c++
+VkPresentInfoKHR presentInfo{};
+presentInfo.sType = VK_STRUCTURE_TYPE_PRESENT_INFO_KHR;
+presentInfo.waitSemaphoreCount = 1;
+presentInfo.pWaitSemaphores = signalSemaphores;
+```
+
+`vkQueuePresentKHR` 把图像交给呈现引擎显示，同时交还对这张图像的使用权。之后不能再使用它，除非重新获取。`pWaitSemaphores` 列出呈现之前要等待的信号量，demo7 等的是渲染完成信号量。返回值里同样会出现 `VK_ERROR_OUT_OF_DATE_KHR` 和 `VK_SUBOPTIMAL_KHR`。
+
+```c++
+result = vkQueuePresentKHR(presentQueue, &presentInfo);
+```
+
+队列必须支持向这个 surface 呈现，demo7 用 `device.presentQueue()`。
+
+&nbsp;
+
+**窗口大小变化与重建**
+
+交换链创建之后，图像尺寸不能改。窗口大小变了，只能建一个新的替换掉。demo7 把重建放在帧循环的开头：
+
+```c++
+if (!resizeRequested)
+{
+	return true;
+}
+resizeRequested = false;
+```
+
+`resizeRequested` 由窗口的尺寸变化事件置位。重建之前先查一次 surface 的能力：
+
+- 尺寸是 0 时不重建，等窗口恢复。
+- 尺寸和当前交换链一致时不重建。
+- 否则调用 `swapchain.create`，`oldSwapchain` 填当前交换链的句柄。创建成功后销毁旧的图像视图和交换链。
+
+重建之前要调用 `device.waitIdle()`，因为交换链里的图像可能还在被 GPU 使用。
+
+`resizeRequested` 是 `runVkPresent` 的局部变量，它的地址被传进窗口的回调。回调 lambda 要按值捕获这个指针，不能按引用捕获函数参数，否则函数返回后指针悬空。
+
+&nbsp;
+
+**所有权**
+
+`Swapchain` 和 `Buffer` 一样是资源对象，不可拷贝，可移动。它拥有交换链句柄和图像视图，销毁时先销毁视图，再销毁交换链。交换链属于逻辑设备，必须先于 device 销毁。
+
+&nbsp;
+
+## 2. 同步
+
+`vkQueueSubmit` 只是提交，不等待，CPU 会立刻往下走，GPU 在后台执行。每帧循环里有三个时刻需要对齐：
+
+- GPU 做完上一帧，才能复用这一帧用过的命令缓冲。
+- 呈现引擎读完交换链图像，GPU 才能往上面写。
+- GPU 写完图像，呈现引擎才能显示它。
+
+围栏（`VkFence`）解决第一个，让 CPU 等 GPU。信号量（`VkSemaphore`）解决后两个，让 GPU 上的两项工作之间排好先后。
+
+&nbsp;
+
+**信号量**
+
+```c++
+VkSemaphoreCreateInfo semaphoreInfo{};
+semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
+vkCreateSemaphore(device, &semaphoreInfo, nullptr, &semaphore);
+```
+
+demo 用到的二进制信号量只有两种状态：未触发、已触发。一项队列操作可以触发它，另一项队列操作可以在开始之前等待它。等待的操作要指明等到哪个阶段为止：
+
+```c++
+submitInfo.waitSemaphoreCount = 1;
+submitInfo.pWaitSemaphores = waitSemaphores;
+submitInfo.pWaitDstStageMask = waitStages;
+```
+
+demo7 等待的阶段是 `TRANSFER`，也就是清屏之前必须等到信号量。触发的一方在提交里声明：
+
+```c++
+submitInfo.signalSemaphoreCount = 1;
+submitInfo.pSignalSemaphores = signalSemaphores;
+```
+
+> 一个二进制信号量不能在已触发的状态下再次被触发。demo7 每个帧槽配两个信号量，轮到同一个槽时，上一次的触发和等待都已经配对完成，所以它们都回到了未触发状态。
+
+&nbsp;
+
+**帧在飞**
+
+每帧都要用一组同步对象和命令缓冲。如果只有一组，每帧提交后 CPU 必须等 GPU 做完才能录下一帧。帧在飞（frames in flight）就是准备几组，轮换使用，让 CPU 录制第 N 帧时 GPU 还可以执行第 N-1 帧。
+
+```c++
+constexpr std::uint32_t kFramesInFlight = 2;
+zvk::Fence fences[kFramesInFlight];
+zvk::Semaphore acquireSemaphores[kFramesInFlight];
+zvk::Semaphore renderSemaphores[kFramesInFlight];
+```
+
+每个槽有一张围栏、两个信号量、一个命令缓冲。每帧开始时先选出本帧的槽，并等它的围栏：
+
+```c++
+const std::uint32_t slot = static_cast<std::uint32_t>(frame % kFramesInFlight);
+if (!fences[slot].wait())
+```
+
+围栏触发，说明这个槽上一帧的工作 GPU 已经全部做完，它的命令缓冲和信号量都可以复用。围栏创建时带 `VK_FENCE_CREATE_SIGNALED_BIT`，因为第 0 帧之前没有提交过，第一次等待要能直接通过。
+
+&nbsp;
+
+**一帧的顺序**
+
+|      | 操作         | 同步                                                       |
+| ---- | ------------ | ---------------------------------------------------------- |
+| 1    | 等围栏       | CPU 等 GPU：`fences[slot].wait()`                          |
+| 2    | 获取图像     | 呈现引擎触发 `acquireSemaphores[slot]`                     |
+| 3    | 提交清屏命令 | 等待获取信号量，执行完触发 `renderSemaphores[slot]` 和围栏 |
+| 4    | 呈现         | 等 GPU：`vkQueuePresentKHR` 等待渲染信号量                 |
+
+围栏只复位一次，就是在第 3 步提交之前。提交会让它重新触发，如果不先复位，下一帧的等待会直接通过，等于没有等。
+
+&nbsp;
+
+**两个信号量各管什么**
+
+- 获取信号量：获取图像时触发，提交时等待。它保证呈现引擎读完这张图像之后，GPU 才开始写。
+- 渲染信号量：提交完成时触发，呈现时等待。它保证 GPU 写完之后，呈现引擎才显示。
+
+去掉这两个信号量，命令照样能提交，但 GPU 可能在呈现引擎读图的同时写图，呈现也可能拿到写到一半的图像。

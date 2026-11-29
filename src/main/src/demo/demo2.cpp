@@ -19,7 +19,7 @@ const char* demo::mouseButtonName(zwin::MouseButton button)
 	return "?";
 }
 
-std::unique_ptr<zwin::ZWindow> demo::createDemoWindow(const char* title)
+std::unique_ptr<zwin::ZWindow> demo::createDemoWindow(const char* title, bool* resizeRequested)
 {
 	auto window = zwin::ZWindow::Create
 	({
@@ -38,9 +38,13 @@ std::unique_ptr<zwin::ZWindow> demo::createDemoWindow(const char* title)
 		VWZ_LOG_INFO("[事件] 关闭请求(WM_CLOSE)——延迟销毁:退出主循环后再销毁窗口");
 	};
 
-	window->onResize = [](std::uint32_t width, std::uint32_t height) 
+	window->onResize = [resizeRequested](std::uint32_t width, std::uint32_t height)
 	{
 		VWZ_LOG_INFO("[事件] 尺寸变化: {}x{}", width, height);
+		if (resizeRequested != nullptr)
+		{
+			*resizeRequested = true;
+		}
 	};
 
 	zwin::ZWindow* const self = window.get();
