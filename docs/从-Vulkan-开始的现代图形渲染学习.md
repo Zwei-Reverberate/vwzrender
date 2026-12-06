@@ -2365,13 +2365,22 @@ resizeRequested = false;
 
 **信号量**
 
+信号量（`VkSemaphore`）是一个同步对象，用来给 GPU 上的两项工作排先后。它不保存数据，只有状态。Vulkan 有二进制和时间线两种信号量，demo7 只用二进制信号量，它有未触发、已触发两种状态。
+
 ```c++
 VkSemaphoreCreateInfo semaphoreInfo{};
 semaphoreInfo.sType = VK_STRUCTURE_TYPE_SEMAPHORE_CREATE_INFO;
 vkCreateSemaphore(device, &semaphoreInfo, nullptr, &semaphore);
 ```
 
-demo 用到的二进制信号量只有两种状态：未触发、已触发。一项队列操作可以触发它，另一项队列操作可以在开始之前等待它。等待的操作要指明等到哪个阶段为止：
+信号量靠两种操作工作，两种操作都写在队列操作里：
+
+- 触发（signal）：把状态改成已触发。
+- 等待（wait）：所在的队列操作停在这里，直到信号量变成已触发，然后把它改回未触发。
+
+两项工作共用一个信号量，先做的那项在结束时触发它，后做的那项在开始前等待它，后一项就一定排在前一项之后。等待和触发都由 GPU 在执行队列操作时完成，CPU 不参与。
+
+等待的操作要指明等到哪个阶段为止，在这个阶段之前的阶段不用等：
 
 ```c++
 submitInfo.waitSemaphoreCount = 1;
@@ -2392,7 +2401,9 @@ submitInfo.pSignalSemaphores = signalSemaphores;
 
 **飞帧**
 
-每帧都要用一组同步对象和命令缓冲。如果只有一组，每帧提交后 CPU 必须等 GPU 做完才能录下一帧。帧在飞（frames in flight）就是准备几组，轮换使用，让 CPU 录制第 N 帧时 GPU 还可以执行第 N-1 帧。
+每帧都要用一组同步对象和命令缓冲。如果只有一组，每帧提交后 CPU 必须等 GPU 做完才能录下一帧。CPU 和 GPU 就串行了。
+
+飞帧（frames in flight）就是准备几组，轮换使用，让 CPU 录制第 N 帧时 GPU 还可以执行第 N-1 帧。
 
 ```c++
 constexpr std::uint32_t kFramesInFlight = 2;
@@ -2402,7 +2413,9 @@ zvk::Semaphore acquireSemaphores[kFramesInFlight];
 std::vector<zvk::Semaphore> renderSemaphores;
 ```
 
-每个槽有一张围栏、一个获取信号量、一个命令缓冲。每帧开始时先选出本帧的槽，并等它的围栏：
+每个飞帧资源组包含一张围栏、一个获取信号量、一个命令缓冲；飞帧资源组又被称为槽。
+
+每帧开始时先选出本帧的槽，并等它的围栏：
 
 ```c++
 const std::uint32_t slot = static_cast<std::uint32_t>(frame % kFramesInFlight);
@@ -2415,25 +2428,50 @@ if (!fences[slot].wait())
 
 **一帧的顺序**
 
-|      | 操作         | 同步                                                         |
-| ---- | ------------ | ------------------------------------------------------------ |
-| 1    | 等围栏       | CPU 等 GPU：`fences[slot].wait()`                            |
-| 2    | 获取图像     | 呈现引擎触发 `acquireSemaphores[slot]`                       |
-| 3    | 提交清屏命令 | 等待获取信号量，执行完触发 `renderSemaphores[imageIndex]` 和围栏 |
-| 4    | 呈现         | 等 GPU：`vkQueuePresentKHR` 等待渲染信号量                   |
+第 1 步：
 
-围栏只复位一次，就是在第 3 步提交之前。提交会让它重新触发，如果不先复位，下一帧的等待会直接通过，等于没有等。
+一帧开始时，CPU 先按 `slot = frame % kFramesInFlight` 选出本帧要用的槽，然后调用 `fences[slot].wait()` 等围栏。这个围栏由上一帧第 3 步提交完成时由 GPU 触发，所以它一旦触发，就说明这个槽上一帧的 GPU 工作已经全部做完。
+
+此时这个槽可以复用：命令缓冲可以重新录制，`acquireSemaphores[slot]` 也可以再次使用。围栏创建时带 `VK_FENCE_CREATE_SIGNALED_BIT`，是为了第 0 帧之前没有提交过时，第一次等待能直接通过。
+
+&nbsp;
+
+第 2 步：
+
+接着 CPU 调用获取交换链图像的接口，拿到本帧的 `imageIndex`。
+
+获取图像成功时，呈现引擎会触发 `acquireSemaphores[slot]`。注意，这时只是获取信号量被触发了，GPU 还不能马上写这张图；GPU 必须等到第 3 步提交里的 wait 通过后，才能开始写 `imageIndex`。
+
+&nbsp;
+
+第 3 步：
+
+第 3 步提交前，CPU 必须先复位围栏：`fences[slot].reset()`。因为围栏触发后会保持已触发状态，如果不先复位，下一帧的 `fences[slot].wait()` 会直接通过，等于没有等 GPU 做完。
+
+复位之后，CPU 调用 `vkQueueSubmit` 提交清屏，写图命令。这次提交会让 GPU 队列等待 `acquireSemaphores[slot]`，等待阶段是 `TRANSFER`，也就是清屏之前必须等到获取信号量。wait 通过后，GPU 才可以开始向刚获取的 `imageIndex` 写入。提交的命令全部执行完时，GPU 会触发两个对象：触发 `renderSemaphores[imageIndex]`，表示这张图已经写完；同时触发 `fences[slot]`，表示这个槽本次提交的工作已经完成，下一轮该槽可以复用。
+
+
+
+第 4 步：
+
+呈现队列调用 `vkQueuePresentKHR` 时等待 `renderSemaphores[imageIndex]`。这个信号量由第 3 步提交完成时 GPU 触发，所以呈现等到它，就说明 GPU 已经写完这张图。wait 通过后，呈现引擎才可以显示 `imageIndex`；同时这个渲染信号量回到未触发状态，同一张图下次提交完成时可以再次触发它。
+
+渲染信号量按交换链图像分配，而不是按帧槽分配，因为它的 wait 在呈现里，围栏管不到呈现；如果按槽复用，轮到同一个槽时上一次呈现可能还没执行 wait，这时再触发同一个信号量就违规了。按图像分配则安全，同一张图像再次被获取成功，说明呈现引擎已经处理完它上一次的呈现，对应的渲染信号量必然已经等待完毕。
+
+&nbsp;
+
+可以概括为：第 1 步 CPU 等围栏，等的是上一帧第 3 步提交做完；第 2 步获取图像时触发获取信号量；第 3 步提交前先复位围栏，GPU 等获取信号量通过后写图，写完触发渲染信号量和围栏；第 4 步呈现等渲染信号量通过后显示图像。
 
 &nbsp;
 
 **两个信号量**
 
-- 获取信号量：获取图像时触发，提交时等待。它保证呈现引擎读完这张图像之后，GPU 才开始写。
+获取信号量：获取图像时触发，提交时等待。它保证呈现引擎读完这张图像之后，GPU 才开始写。
 
-- 渲染信号量：提交的命令执行完时触发，呈现时等待。它保证 GPU 写完这张图像之后，呈现引擎才显示它。
+渲染信号量：提交的命令执行完时触发，呈现时等待。它保证 GPU 写完这张图像之后，呈现引擎才显示它。
 
 两者按不同的单位分配。获取信号量的等待写在提交里，围栏触发就说明这次等待已经做完，所以它可以按帧槽分配。渲染信号量的等待在呈现里，围栏管不到呈现：轮到同一个槽时，上一次的呈现可能还没有执行它的等待，这时再触发同一个信号量就违反了上面的规则。demo7 因此给每张交换链图像单独配一个渲染信号量，提交时用 `renderSemaphores[imageIndex]`。一张图像被再次取到，说明呈现引擎已经处理完它上一次的呈现，对应的渲染信号量必然已经等待完毕。
 
-- 渲染信号量：提交完成时触发，呈现时等待。它保证 GPU 写完之后，呈现引擎才显示。
+去掉这两个信号量，命令依然能提交，但 GPU 可能在呈现引擎读图的同时写图，呈现也可能拿到写到一半的图像。
 
-去掉这两个信号量，命令照样能提交，但 GPU 可能在呈现引擎读图的同时写图，呈现也可能拿到写到一半的图像。
+&nbsp;
