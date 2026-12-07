@@ -16,6 +16,13 @@ target_include_directories(${PROJECT_NAME} PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
 )
 
+include(${CMAKE_SOURCE_DIR}/cmake/embedshaders.cmake)
+vwz_embed_shaders(${PROJECT_NAME}
+    SOURCES
+        "${CMAKE_SOURCE_DIR}/assets/shader/triangle.vert"
+        "${CMAKE_SOURCE_DIR}/assets/shader/triangle.frag"
+)
+
 set_target_properties(${PROJECT_NAME} PROPERTIES
     OUTPUT_NAME "vwzrender"
     VS_DEBUGGER_WORKING_DIRECTORY "${CMAKE_SOURCE_DIR}"

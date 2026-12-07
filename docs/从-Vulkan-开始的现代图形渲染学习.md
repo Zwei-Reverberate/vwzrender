@@ -2475,3 +2475,273 @@ if (!fences[slot].wait())
 去掉这两个信号量，命令依然能提交，但 GPU 可能在呈现引擎读图的同时写图，呈现也可能拿到写到一半的图像。
 
 &nbsp;
+
+# 7. 图形管线与三角形绘制
+
+在上文中，我们已经能把清屏结果呈现到窗口，但 GPU 做的仍然只是并行填充一块内存。要画出三角形，还需要着色器和图形管线。
+
+&nbsp;
+
+## 1. 着色器
+
+**GLSL 与 SPIR-V**
+
+GPU 上执行的着色器代码用 GLSL 编写。Vulkan 不接受 GLSL 文本，只接受一种标准化的二进制中间表示SPIR-V。所以项目源码选择在构建时编译成 .spv 字节码。三角形的顶点着色器：
+
+```c++
+#version 450
+
+vec2 positions[3] = vec2[](
+    vec2(0.0, -0.5),   // 上中(红)
+    vec2(0.5, 0.5),    // 右下(绿)
+    vec2(-0.5, 0.5)    // 左下(蓝)
+);
+
+vec3 colors[3] = vec3[](
+    vec3(1.0, 0.0, 0.0),
+    vec3(0.0, 1.0, 0.0),
+    vec3(0.0, 0.0, 1.0)
+);
+
+layout(location = 0) out vec3 fragColor;
+
+void main()
+{
+    gl_Position = vec4(positions[gl_VertexIndex], 0.0, 1.0);
+    fragColor = colors[gl_VertexIndex];
+}
+```
+
+顶点着色器每个顶点执行一次。`gl_VertexIndex` 是本次顶点的编号，由绘制命令给出；没有顶点缓冲时，编号被用来索引写死的常量数组。`gl_Position` 是输出，顶点的裁剪空间坐标，这里 z 取 0、w 取 1，落进标准立方体内。
+
+片元着色器每个片元执行一次：
+
+```c++
+#version 450
+
+layout(location = 0) in vec3 fragColor;
+
+layout(location = 0) out vec4 outColor;
+
+void main()
+{
+    outColor = vec4(fragColor, 1.0);
+}
+```
+
+`outColor` 写入颜色附件。三个顶点各带一份 fragColor，片元拿到的是三份按位置插值的结果，所以屏幕上是三色渐变，而不是三个纯色块。两个着色器的入口点都叫 main，SPIR-V 模块的入口点按名字查找。
+
+&nbsp;
+
+**编译时嵌入**
+
+着色器源码放在 `assets/shader/`。程序运行时不读任何文件：构建链在编译期把 GLSL 变成 C++ 数组，编进可执行文件。
+
+GLSL 源文件 -- glslc --> .spv 字节码 -- CMake 脚本 --> C++ 头文件 -- #include --> 程序内常量
+
+链条封在 `vwz_embed_shaders`（`cmake/embedshaders.cmake`）里：
+
+- 每个着色器一条 `add_custom_command`：声明产物（构建目录里的 .spv）、命令（glslc，`--target-env=vulkan1.3` 声明目标环境）、依赖（GLSL 源文件）。改一个着色器只重编它，不改就全部跳过。
+- .spv 是构建期才生成的二进制，配置期不存在，所以"打包成头文件"这步也必须在构建期执行：用 `cmake -P` 的脚本模式跑 `embed-spirv.cmake`。
+- 脚本把每个 .spv 的字节按小端序每 4 字节拼成一个 `std::uint32_t`。这个字序正是 `vkCreateShaderModule` 接口的要求：`pCode` 的类型是 `uint32_t*`，`codeSize` 是字节数。
+- 产物是一个生成头文件，形如 `inline constexpr std::uint32_t kTriangleVert[]` 与 `kTriangleVertSize`，放在 `namespace shaders` 里。名字按文件名生成：`triangle.vert` 去扩展名、分段、每段首字母大写、加 k 前缀。
+- 一个 `add_custom_target` 汇总头文件这个产物，`add_dependencies` 保证可执行文件编译前头文件已就绪，`target_include_directories` 把生成目录加进包含路径。
+
+新增着色器只需往调用处加一行：
+
+```cmake
+vwz_embed_shaders(${PROJECT_NAME}
+    SOURCES
+        "${CMAKE_SOURCE_DIR}/assets/shader/triangle.vert"
+        "${CMAKE_SOURCE_DIR}/assets/shader/triangle.frag"
+)
+```
+
+运行时零文件依赖，可执行文件单文件即可运行，也不存在工作目录不对导致加载失败的问题。
+
+&nbsp;
+
+**着色器模块**
+
+字节码进入 Vulkan 的入口是着色器模块：
+
+```c++
+VkShaderModuleCreateInfo createInfo{};
+createInfo.sType = VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO;
+createInfo.codeSize = size;
+createInfo.pCode = code;
+
+vkCreateShaderModule(device, &createInfo, nullptr, &m_module);
+```
+
+> 若 `pCode` 指向 SPIR-V 代码，`codeSize` 必须是 4 的倍数（VUID-VkShaderModuleCreateInfo-codeSize-08735）。
+
+SPIR-V 以 32 位字为单位，字节长度必须是 4 的倍数；`zvk::ShaderModule::create` 的参数检查会拒绝不满足的输入。
+
+模块只是管线的编译输入。管线创建时把模块中的代码翻译进管线自身的表示，创建完成后模块不再被引用，可以立刻销毁。demo8 在创建管线之后马上释放两个模块，管线长期独立存在。
+
+&nbsp;
+
+## 2. 图形管线
+
+图形管线是"怎么画"的完整配置：顶点怎么变成图元、图元怎么光栅化、片元怎么合成进附件。它由一份 `VkGraphicsPipelineCreateInfo` 描述，主体是各管一段的子结构，由 `zvk::GraphicsPipeline::create` 封装：
+
+```c++
+zvk::GraphicsPipeline pipeline;
+pipeline.create(device.handle(), vertModule, fragModule, swapchain.format());
+```
+
+**可编程阶段**
+
+```c++
+stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;
+stages[0].module = vert.handle();
+stages[0].pName = "main";
+```
+
+demo8 挂两个阶段：顶点与片元。`pName` 指定入口点的名字——模块里可以有多个入口点，按名字查找。
+
+&nbsp;
+
+**固定功能状态**
+
+阶段之间的段落不可编程，由各子结构配置：
+
+- 顶点输入：怎么从缓冲取顶点属性。demo8 没有顶点缓冲，绑定和属性描述计数为 0——这是"没有顶点缓冲"的准确表达，不是"忘了配"。
+- 图元装配：`TRIANGLE_LIST`，每 3 个顶点拼一个独立三角形。
+- 视口/裁剪：只声明数量，各 1 个；矩形是动态状态，录制时下发。
+- 光栅化：`FILL` 填充、不剔除、线宽 1.0。
+- 多重采样：单采样。
+- 颜色混合：不混合，片元输出直写附件，写入掩码开 RGBA 四通道。
+
+&nbsp;
+
+**管线布局**
+
+管线布局声明管线配套的资源：它要用哪些描述符集、哪些推送常量。demo8 的三角形不需要任何资源，布局为空，但空布局也是一个要显式创建的 Vulkan 对象，由管线持有。
+
+&nbsp;
+
+**动态渲染声明**
+
+传统 Vulkan 把"渲染写入哪些附件、怎么清、怎么存"编成 `VkRenderPass` 和 `VkFramebuffer` 两个对象，管线创建时绑定 RenderPass。动态渲染（Vulkan 1.3 核心）去掉了它们：渲染目标的信息在每次录制时直接声明，管线上只保留"格式契约"：
+
+```c++
+renderingInfo.colorAttachmentCount = colorCount;
+renderingInfo.pColorAttachmentFormats = colorFormats;
+renderingInfo.depthAttachmentFormat = depthFormat;
+
+pipelineInfo.pNext = &renderingInfo;
+pipelineInfo.renderPass = VK_NULL_HANDLE;
+```
+
+`VkPipelineRenderingCreateInfo` 挂在创建信息的 `pNext` 上，声明管线将来输出到什么格式的附件；录制时实际附件的格式必须与之一致，否则校验层报错。`renderPass` 留空，是动态渲染中"没有 RenderPass"的准确表达。
+
+> 使用 `vkCmdBeginRendering` 需要启用 dynamicRendering 特性（VUID-vkCmdBeginRendering-dynamicRendering-06446）。
+
+&nbsp;
+
+**动态状态**
+
+```c++
+const VkDynamicState dynamicStates[] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR };
+```
+
+列进动态清单的状态，创建时不给终值，改值不需要重建管线。视口和裁剪是动态的，所以窗口尺寸变化、交换链重建之后管线原样复用，每帧录制时按新尺寸下发。
+
+&nbsp;
+
+**所有权**
+
+`ShaderModule` 和 `GraphicsPipeline` 都是资源对象，不可拷贝，可移动。管线与布局都属于逻辑设备，销毁顺序先管线后布局，必须先于设备销毁。
+
+&nbsp;
+
+## 3. 渲染与绘制
+
+管线就绪后，帧循环的骨架沿用 demo7：选槽、等围栏、获取图像、复录命令缓冲、提交、呈现。变化都在命令缓冲的录制内容里，另有一处等待阶段的调整。
+
+**布局迁移**
+
+demo7 的写图路径是传输：`UNDEFINED -> TRANSFER_DST` 清屏再迁走。demo8 的写图路径是渲染：GPU 以颜色附件的形式写图，布局目标换成 `COLOR_ATTACHMENT_OPTIMAL`：
+
+```c++
+toColor.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+toColor.newLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+toColor.srcAccessMask = 0;
+toColor.dstAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
+
+vkCmdPipelineBarrier(cmd,
+    VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT, ...);
+```
+
+渲染结束后再从 `COLOR_ATTACHMENT_OPTIMAL` 迁到 `PRESENT_SRC_KHR` 交给呈现。`srcAccessMask` 取 0 是因为旧内容会被附件的 loadOp 丢弃，无须等谁读完。
+
+&nbsp;
+
+**附件与渲染范围**
+
+渲染目标不是对象，是两条录制时现填的结构：
+
+```c++
+colorAttachment.imageView = imageView;
+colorAttachment.imageLayout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
+colorAttachment.loadOp = VK_ATTACHMENT_LOAD_OP_CLEAR;
+colorAttachment.storeOp = VK_ATTACHMENT_STORE_OP_STORE;
+colorAttachment.clearValue = clearValue;
+```
+
+`loadOp` 是渲染开始时对附件旧内容的处置：CLEAR 表示丢弃并填入 clearValue——demo7 用 `vkCmdClearColorImage` 显式清屏，这是渲染路径的对应物。`storeOp` 是渲染结束时的处置：STORE 表示把渲染结果写回，供呈现使用。
+
+`VkRenderingInfo` 把附件和渲染范围装在一起，范围本帧等于交换链 extent：
+
+> 开始一个渲染实例之后，命令缓冲就处于可录制绘制命令的状态（vkCmdBeginRendering）。
+
+```c++
+vkCmdBeginRendering(cmd, &renderingInfo);
+// ... 绘制 ...
+vkCmdEndRendering(cmd);
+```
+
+绘制命令只能录在这对调用之间。
+
+&nbsp;
+
+**视口与绑定**
+
+进入渲染会话后补上动态状态并绑定管线：
+
+```c++
+const VkViewport viewport{ 0.0f, 0.0f,
+    static_cast<float>(extent.width), static_cast<float>(extent.height), 0.0f, 1.0f };
+
+vkCmdSetViewport(cmd, 0, 1, &viewport);
+vkCmdSetScissor(cmd, 0, 1, &scissor);
+vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline.handle());
+```
+
+视口是 NDC 到图像坐标的映射：前四项定位并缩放 x、y，后两项是深度范围。这组值每帧从交换链 extent 现取。
+
+&nbsp;
+
+**绘制**
+
+```c++
+vkCmdDraw(cmd, 3, 1, 0, 0);
+```
+
+四个参数依次是 vertexCount、instanceCount、firstVertex、firstInstance。执行时 GPU 按当前图元拓扑取 3 个连续顶点索引拼出三角形，实例绘制 1 次；`gl_VertexIndex` 就从这组连续编号里取值。
+
+光栅化把三角形覆盖的每个像素生成片元，各执行一次片元着色器；片元的输入属性按它在三角形内的位置插值，输出直写进颜色附件。渲染结束、storeOp 写回、布局迁到 `PRESENT_SRC` 之后，第 6 课的呈现链路把图像送上屏幕。
+
+&nbsp;
+
+**等待阶段**
+
+demo7 提交里等获取信号量的阶段是 `TRANSFER`：清屏之前必须等到。demo8 换成 `COLOR_ATTACHMENT_OUTPUT`：本帧第一个碰这张图像的动作是渲染时的附件写入，等到颜色输出阶段之前即可，在此之前不写图的命令不被阻塞。
+
+其余同步与 demo7 完全一致：提交完成时触发 `renderSemaphores[imageIndex]` 和 `fences[slot]`，呈现等渲染信号量，槽靠围栏轮换。重建时交换链换新，管线不动，渲染信号量按新图像数量重建。
+
+&nbsp;
+
